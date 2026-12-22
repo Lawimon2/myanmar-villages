@@ -108,6 +108,77 @@
   function hrefOf(r) { return '#/' + r.type + '/' + encodeURIComponent(r.code); }
 
   /* ================================================================
+     Navigation history
+
+     Links are intercepted and pushed with a depth counter, so the back
+     control can step back through exactly the places you walked into
+     instead of jumping all the way home.
+     ================================================================ */
+  function depth() {
+    return (history.state && typeof history.state.d === 'number') ? history.state.d : 0;
+  }
+  function navTo(href, replace) {
+    if (!href) return;
+    if (replace) history.replaceState({ d: depth() }, '', href);
+    else history.pushState({ d: depth() + 1 }, '', href);
+    route();
+  }
+  function initNav() {
+    history.replaceState({ d: depth() }, '', location.hash || '#/');
+    document.addEventListener('click', function (e) {
+      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      var a = e.target && e.target.closest ? e.target.closest('a[href^="#/"]') : null;
+      if (!a) return;
+      e.preventDefault();
+      var href = a.getAttribute('href');
+      if (href === (location.hash || '#/')) return;
+      navTo(href);
+    });
+    var busy = false;
+    function onPop() {
+      if (busy) return;
+      busy = true;
+      setTimeout(function () { busy = false; }, 0);
+      route();
+    }
+    window.addEventListener('popstate', onPop);
+    window.addEventListener('hashchange', onPop);
+  }
+
+  /* ================================================================
+     Multi-term queries
+
+     "Taung Pauk, Kyainseikgyi, Kayin" — the first term is what you are
+     looking for, the rest narrow it down to places that sit under them.
+     Commas, Myanmar's ၊ and ။, the Arabic comma and semicolons all split.
+     ================================================================ */
+  function splitTerms(q) {
+    return String(q || '').split(/[,;\u060C\u104A\u104B]+/)
+      .map(function (s) { return s.trim(); })
+      .filter(Boolean);
+  }
+  /* every name on the way up, in both scripts, plus the country */
+  function contextOf(r) {
+    var en = [labelled(r, 'en')], mm = [r.mm || r.en], ch = chainOf(r), i;
+    for (i = 0; i < ch.length; i++) {
+      en.push(labelled(ch[i], 'en'));
+      mm.push(ch[i].mm || ch[i].en);
+    }
+    en.push('Myanmar'); mm.push('\u1019\u103C\u1014\u103A\u1019\u102C\u1014\u102D\u102F\u1004\u103A\u1004\u1036');
+    return { en: norm(en.join(' ~ ')), mm: mm.join(' ~ ') };
+  }
+  function matchesTerms(r, terms) {
+    if (!terms.length) return true;
+    var ctx = contextOf(r), i, t;
+    for (i = 0; i < terms.length; i++) {
+      t = terms[i];
+      if (MM_RE.test(t)) { if (ctx.mm.indexOf(t) < 0) return false; }
+      else if (ctx.en.indexOf(norm(t)) < 0) return false;
+    }
+    return true;
+  }
+
+  /* ================================================================
      Search index
      ================================================================ */
   function buildIndex() {
@@ -139,8 +210,10 @@
   }
 
   function search(query, limit) {
-    var q = query.trim();
-    if (q.length < 1) return [];
+    var terms = splitTerms(query);
+    if (!terms.length) return { items: [], total: 0, main: '', filters: [] };
+    var q = terms[0];
+    var filters = terms.slice(1);
     var isMM = MM_RE.test(q);
     var qn = norm(q), qs = squash(q);
     var isCode = /^(mmr[0-9a-z]*|\d{3,})$/i.test(qn.replace(/\s/g, ''));
@@ -169,9 +242,21 @@
       hits.push([s, i]);
     }
     hits.sort(function (a, b) { return b[0] - a[0] || IDX.low[a[1]].localeCompare(IDX.low[b[1]]); });
-    var out = [];
+
+    var out = [], r0;
+    if (filters.length) {
+      /* keep only the places that sit under every one of the extra terms.
+         Only the best-scoring 8000 are walked: past that the first term is
+         so broad that the rest could not be meaningful matches anyway. */
+      var scan = Math.min(hits.length, 8000);
+      for (i = 0; i < scan; i++) {
+        r0 = rec(IDX.ty[hits[i][1]], IDX.ix[hits[i][1]]);
+        if (matchesTerms(r0, filters)) out.push(r0);
+      }
+      return { items: out.slice(0, limit), total: out.length, main: q, filters: filters };
+    }
     for (i = 0; i < hits.length && i < limit; i++) out.push(rec(IDX.ty[hits[i][1]], IDX.ix[hits[i][1]]));
-    return { items: out, total: hits.length };
+    return { items: out, total: hits.length, main: q, filters: filters };
   }
 
   function highlight(text, query) {
@@ -282,11 +367,18 @@
 
   function renderResults(query) {
     var res = search(query, 1200);
-    lastResults = { res: res, query: query };
+    lastResults = { res: res, query: res.main || query };
     shownCount = Math.min(PAGE, res.items.length);
     $('emptyState').hidden = res.items.length > 0;
     $('resultsHead').innerHTML = res.items.length
-      ? '<span>' + nf(res.total) + ' result' + (res.total === 1 ? '' : 's') + ' for “' + esc(query) + '”</span>'
+      ? '<span>' + nf(res.total) + ' result' + (res.total === 1 ? '' : 's') +
+        ' for \u201C' + esc(res.main) + '\u201D' +
+        (res.filters.length
+          ? ' <span class="filter-note">within ' +
+            res.filters.map(function (f) {
+              return '<span class="filter-chip' + (MM_RE.test(f) ? ' mm' : '') + '">' + esc(f) + '</span>';
+            }).join(' ') + '</span>'
+          : '') + '</span>'
       : '';
     paintRows();
     showView('results');
@@ -308,9 +400,12 @@
     var addrEn = fullAddress(r, 'en'), addrMm = fullAddress(r, 'mm');
     var h = '';
 
-    h += '<div class="detail-top"><a class="back-link" href="#/">' +
-         '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" ' +
-         'stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg> Back to search</a></div>';
+    var chev = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
+      'stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg> ';
+    /* one step back through the places actually walked into, not straight home */
+    h += '<div class="detail-top">' + (depth() > 0
+      ? '<button class="back-link" id="backBtn" type="button">' + chev + 'Back</button>'
+      : '<a class="back-link" href="#/">' + chev + 'Back to search</a>') + '</div>';
 
     h += '<div class="detail-card">';
     h += '<div class="detail-hero">' +
@@ -370,6 +465,8 @@
     }
 
     $('detail').innerHTML = h;
+    var bb = $('backBtn');
+    if (bb) bb.addEventListener('click', function () { history.back(); });
     if (kids.length) paintKids(kids, PAGE);
     showView('detail');
     window.scrollTo(0, 0);
@@ -430,7 +527,7 @@
       var r = findByCode(parts[0], decodeURIComponent(parts[1]));
       if (r) { renderDetail(r); return; }
     }
-    location.hash = '#/';
+    navTo('#/', true);
   }
 
   /* ================================================================
@@ -486,7 +583,7 @@
       $('clearBtn').hidden = !v;
       var target = v.trim() ? '#/search/' + encodeURIComponent(v.trim()) : '#/';
       if (location.hash !== target) {
-        history.replaceState(null, '', target);
+        history.replaceState({ d: depth() }, '', target);
         route();
       }
     }
@@ -498,7 +595,7 @@
       if (e.key === 'Escape') { input.value = ''; run(); }
       if (e.key === 'Enter') {
         var first = document.querySelector('#resultList .row');
-        if (first) { input.blur(); location.hash = first.getAttribute('href'); }
+        if (first) { input.blur(); navTo(first.getAttribute('href')); }
       }
       if (e.key === 'ArrowDown') {
         var f = document.querySelector('#resultList .row');
@@ -548,7 +645,7 @@
       buildIndex();
       $('builtOn').textContent = 'data built ' + DATA.meta.built;
       initSearch();
-      window.addEventListener('hashchange', route);
+      initNav();
       route();
       if (!location.hash || location.hash === '#/') setTimeout(function () {
         if (window.innerWidth > 720) $('q').focus();
